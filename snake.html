@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Snake – Kopf & Bier (stabil, lokale Bilder)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, Arial, sans-serif; background: #0b0d0f; color: #e6e6e6; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 16px; }
+  header { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  h1 { margin: .2rem 0; font-size: 1.2rem; }
+  .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button, input[type="range"] { appearance: none; border: none; border-radius: 8px; padding: 8px 12px; }
+  button { background: #2b90d9; color: #fff; cursor: pointer; }
+  main { display: grid; grid-template-columns: 1fr 260px; gap: 12px; align-items: start; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  canvas { width: 100%; background: #0b0d0f; border-radius: 10px; border: 1px solid #2a2f36; }
+  .panel { background: #151a20; border: 1px solid #2a2f36; border-radius: 10px; padding: 10px; }
+  .panel div { margin: 6px 0; }
+  small.mute { opacity: .7; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Snake: Kopf & Bier – 60px & Retro</h1>
+    <div class="controls">
+      <button id="btn-start">Start</button>
+      <button id="btn-pause">Pause</button>
+      <button id="btn-restart">Neu</button>
+      <label>Speed <input id="speed" type="range" min="4" max="18" value="10"/></label>
+    </div>
+  </header>
+
+  <main>
+    <canvas id="game" width="720" height="480"></canvas>
+    <aside class="panel">
+      <div>Punkte: <span id="score">0</span></div>
+      <div>Rekord: <span id="hiscore">0</span></div>
+      <div>Länge: <span id="length">1</span></div>
+      <hr/>
+      <div><strong>Steuerung:</strong> Pfeile/WASD, R=Neu, P=Pause. Auf Mobil: wischen.</div>
+      <small class="mute">Lädt lokale Bilder: kopf.png & sprite.png</small>
+    </aside>
+  </main>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+
+  // --- Basis-Setup ---
+  const TILE = 60;
+  const COLS = Math.floor(canvas.width / TILE);
+  const ROWS = Math.floor(canvas.height / TILE);
+
+  // Bilder (lokal im selben Ordner)
+  const headImg = new Image(); headImg.src = 'kopf.png';
+  const foodImg = new Image(); foodImg.src = 'sprite.png';
+
+  // Warten auf Bild-Load (robust, ohne decode)
+  function waitImage(img){
+    return new Promise((resolve) => {
+      if (img.complete && img.naturalWidth) return resolve();
+      img.onload = () => resolve();
+      img.onerror = () => resolve(); // notfalls weiter, wir haben Fallbacks
+    });
+  }
+  const assetsReady = Promise.all([waitImage(headImg), waitImage(foodImg)]);
+
+  // --- Hintergrund ---
+  function drawRetroBG(){
+    const w = canvas.width, h = canvas.height;
+    ctx.save();
+    const g = ctx.createLinearGradient(0,0,0,h);
+    g.addColorStop(0, '#0b0d10'); g.addColorStop(1, '#08090b');
+    ctx.fillStyle = g; ctx.fillRect(0,0,w,h);
+
+    ctx.globalAlpha = 0.12;
+    for (let y=0; y<h; y+=2) { ctx.fillStyle = '#000'; ctx.fillRect(0,y,w,1); }
+    ctx.globalAlpha = 1;
+
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.lineWidth = 1;
+    for (let x=0; x<=COLS; x++) { ctx.beginPath(); ctx.moveTo(x*TILE, 0); ctx.lineTo(x*TILE, h); ctx.stroke(); }
+    for (let y=0; y<=ROWS; y++) { ctx.beginPath(); ctx.moveTo(0, y*TILE); ctx.lineTo(canvas.width, y*TILE); ctx.stroke(); }
+    ctx.restore();
+  }
+
+  // --- State & Utils ---
+  let snake = [], prevSnake = [];
+  let dir = {x:1, y:0}, nextDir = {x:1, y:0};
+  let food = {x:0,y:0}, score = 0, running = false;
+  let lastStepTime = 0;
+  let stepInterval = 1/10; // default 10 steps/s
+
+  const speedEl = document.getElementById('speed');
+  function updateStepInterval(){
+    const stepsPerSec = speedEl ? Number(speedEl.value || 10) : 10;
+    stepInterval = 1 / Math.max(1, stepsPerSec);
+  }
+  if (speedEl) speedEl.addEventListener('input', updateStepInterval);
+
+  function setScore(v){ const el = document.getElementById('score'); if (el) el.textContent = v; }
+  function setLength(v){ const el = document.getElementById('length'); if (el) el.textContent = v; }
+  function setHi(v){ const el = document.getElementById('hiscore'); if (el) el.textContent = v; }
+
+  let rngSeed = Date.now() % 2147483647;
+  function rand(){ rngSeed = (rngSeed * 48271) % 2147483647; return rngSeed / 2147483647; }
+
+  function reset(){
+    updateStepInterval();
+    snake = [{ x: Math.floor(COLS/2), y: Math.floor(ROWS/2) }];
+    prevSnake = JSON.parse(JSON.stringify(snake));
+    dir = {x:1, y:0}; nextDir = {x:1, y:0};
+    score = 0; setScore(0); setLength(1);
+    placeFood();
+    running = false;
+    lastStepTime = performance.now()/1000;
+    draw(0); // einmal initial zeichnen
+  }
+
+  function start(){
+    if (running) return;
+    running = true;
+    lastStepTime = performance.now()/1000;
+    requestAnimationFrame(frame);
+  }
+
+  function pause(){ running = false; }
+
+  function gameOver(){
+    pause();
+    const hi = Number(localStorage.getItem('beerSnakeHi')||0);
+    const nh = Math.max(hi, score); localStorage.setItem('beerSnakeHi', nh); setHi(nh);
+
+    ctx.save(); ctx.fillStyle='rgba(0,0,0,0.6)'; ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.fillStyle='#fff'; ctx.font='bold 36px system-ui, sans-serif'; ctx.textAlign='center';
+    ctx.fillText('Game Over', canvas.width/2, canvas.height/2 - 10);
+    ctx.font='18px system-ui, sans-serif'; ctx.fillText('R: Neustart', canvas.width/2, canvas.height/2 + 22);
+    ctx.restore();
+  }
+
+  function placeFood(){
+    let x,y,ok=false;
+    while(!ok){
+      x = Math.floor(rand()*COLS);
+      y = Math.floor(rand()*ROWS);
+      ok = !snake.some(s => s.x===x && s.y===y);
+    }
+    food = {x,y};
+  }
+
+  function step(){
+    // prev zuerst sichern
+    prevSnake = JSON.parse(JSON.stringify(snake));
+
+    if ((nextDir.x !== -dir.x) || (nextDir.y !== -dir.y)) dir = nextDir;
+
+    const head = { x: snake[0].x + dir.x, y: snake[0].y + dir.y };
+    // Wrap
+    if (head.x < 0) head.x = COLS-1;
+    if (head.x >= COLS) head.x = 0;
+    if (head.y < 0) head.y = ROWS-1;
+    if (head.y >= ROWS) head.y = 0;
+
+    if (snake.some(s => s.x===head.x && s.y===head.y)) { gameOver(); return; }
+
+    snake.unshift(head);
+    if (head.x===food.x && head.y===food.y){
+      score += 10; setScore(score); setLength(snake.length);
+      placeFood();
+    } else {
+      snake.pop();
+    }
+  }
+
+  function lerpPos(a, b, t){
+    let dx = b.x - a.x, dy = b.y - a.y;
+    if (dx >  COLS/2) dx -= COLS;
+    if (dx < -COLS/2) dx += COLS;
+    if (dy >  ROWS/2) dy -= ROWS;
+    if (dy < -ROWS/2) dy += ROWS;
+    return { x: a.x + dx*t, y: a.y + dy*t };
+  }
+
+  function roundRect(x,y,w,h,r){
+    ctx.beginPath();
+    ctx.moveTo(x+r, y);
+    ctx.arcTo(x+w, y,   x+w, y+h, r);
+    ctx.arcTo(x+w, y+h, x,   y+h, r);
+    ctx.arcTo(x,   y+h, x,   y,   r);
+    ctx.arcTo(x,   y,   x+w, y,   r);
+    ctx.closePath();
+  }
+
+  function drawSnake(alpha){
+    // Body
+    ctx.save();
+    for (let i=1; i<snake.length; i++){
+      const p = prevSnake[i] || snake[i];
+      const c = snake[i];
+      const ip = lerpPos(p, c, alpha);
+      const x = ((ip.x % COLS + COLS) % COLS) * TILE;
+      const y = ((ip.y % ROWS + ROWS) % ROWS) * TILE;
+      const inset=10, w=TILE-2*inset, h=TILE-2*inset;
+      roundRect(x+inset, y+inset, w, h, 12);
+      ctx.fillStyle = i % 2 ? '#1f8a4c' : '#2cb36b';
+      ctx.fill();
+    }
+    ctx.restore();
+
+    // Head
+    const pH = prevSnake[0] || snake[0];
+    const cH = snake[0];
+    const ipH = lerpPos(pH, cH, alpha);
+    const cx = ((ipH.x % COLS + COLS) % COLS) * TILE + TILE/2;
+    const cy = ((ipH.y % ROWS + ROWS) % ROWS) * TILE + TILE/2;
+    const angle = dir.x===1 ? 0 : dir.x===-1 ? Math.PI : dir.y===1 ? Math.PI/2 : -Math.PI/2;
+
+    ctx.save(); ctx.translate(cx,cy); ctx.rotate(angle);
+    const size = TILE;
+    if (headImg.complete && headImg.naturalWidth) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(headImg, -size/2, -size/2, size, size);
+    } else {
+      ctx.fillStyle = '#2cb36b'; ctx.fillRect(-size/2, -size/2, size, size);
+    }
+    ctx.restore();
+  }
+
+  function drawFood(){
+    const x = food.x*TILE + 6;
+    const y = food.y*TILE + 6;
+    const s = TILE - 12;
+    if (foodImg.complete && foodImg.naturalWidth) {
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(foodImg, x, y, s, s);
+    } else {
+      ctx.save(); ctx.fillStyle='#f0c419'; ctx.beginPath(); ctx.arc(x+s/2,y+s/2,s/2,0,Math.PI*2); ctx.fill(); ctx.restore();
+    }
+  }
+
+  function draw(alpha){
+    drawRetroBG();
+    drawFood();
+    drawSnake(alpha);
+  }
+
+  function frame(nowMs){
+    if (!running) return;
+    const now = nowMs / 1000;
+
+    // mehrere Steps nachholen (cap 5)
+    let steps = 0;
+    while (now - lastStepTime >= stepInterval && steps < 5){
+      step();
+      lastStepTime += stepInterval;
+      steps++;
+      if (!running) return;
+    }
+
+    const alpha = Math.max(0, Math.min(1, (now - lastStepTime) / stepInterval));
+    draw(alpha);
+    requestAnimationFrame(frame);
+  }
+
+  // Input
+  function setDir(nx, ny){ if (nx === -dir.x && ny === -dir.y) return; nextDir = {x:nx, y:ny}; }
+  const btnStart = document.getElementById('btn-start');
+  const btnPause = document.getElementById('btn-pause');
+  const btnRestart = document.getElementById('btn-restart');
+  if (btnStart) btnStart.onclick = start;
+  if (btnPause) btnPause.onclick = pause;
+  if (btnRestart) btnRestart.onclick = () => { reset(); start(); };
+  if (speedEl)   speedEl.oninput = updateStepInterval;
+
+  document.addEventListener('keydown', (e) => {
+    const k = (e.key || '').toLowerCase();
+    if (k==='w' || k==='arrowup') setDir(0,-1);
+    else if (k==='s' || k==='arrowdown') setDir(0,1);
+    else if (k==='a' || k==='arrowleft') setDir(-1,0);
+    else if (k==='d' || k==='arrowright') setDir(1,0);
+    else if (k==='p') pause();
+    else if (k==='r') { reset(); start(); }
+  });
+
+  // Start erst wenn Bilder geladen
+  assetsReady.then(() => { reset(); start(); }).catch(() => { reset(); start(); });
+})();
+</script>
